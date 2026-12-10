@@ -1,0 +1,32 @@
+{
+  "manifestVersion": 2,
+  "id": "session-cleanup",
+  "name": "Session Cleanup",
+  "version": "0.1.0",
+  "description": "Frees memory: closes finished, idle agent tabs in project workspaces and starts new Home Chats for idle bots.",
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "capabilities": [
+    { "kind": "settings:own" },
+    { "kind": "storage:own" },
+    { "kind": "notifications:show" }
+  ],
+  "contributes": {
+    "commands": [
+      { "id": "session-cleanup.runNow", "title": "Close finished sessions now" }
+    ],
+    "statusBarItems": [
+      { "id": "status", "icon": "zap", "tooltip": "Session Cleanup: close finished sessions now", "command": "session-cleanup.runNow" }
+    ],
+    "settings": [
+      { "key": "tabIdleMinutes", "title": "Close finished agent tabs after this many idle minutes (0 = off)", "type": "integer", "default": 30, "minimum": 0 },
+      { "key": "botChatsEnabled", "title": "Start a new Home Chat for idle bots", "type": "boolean", "default": false },
+      { "key": "botIdleMinutes", "title": "Reset a bot's Home Chat after this many idle minutes (0 = off)", "type": "integer", "default": 120, "minimum": 0 },
+      { "key": "bots", "title": "Bots to include (comma-separated names; empty = all bots)", "type": "string", "default": "" }
+    ]
+  }
+}
