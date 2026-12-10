@@ -16,7 +16,7 @@ It works for every agent kind (Claude, Codex, Gemini, ...).
 - **Command palette: "Close finished sessions now".** The status bar ⚡ item runs it too. It does
   both steps (bots only when they are on) and ignores the timers. It still touches only `done`
   agents.
-- It writes every close and reset to the plugin log: `orca plugin logs local.session-cleanup`.
+- It writes every close and reset to the plugin log: `orca plugin logs coziboy.session-cleanup`.
 
 It checks once a minute.
 
@@ -47,9 +47,19 @@ then in `~/Applications/...`, then on `PATH`.
 ## Install
 
 ```sh
-orca plugin dev load /path/to/orca-session-cleanup            # prints an approval fingerprint
+orca plugin install coziboy/orca-session-cleanup                          # prints an approval fingerprint
+orca plugin install coziboy/orca-session-cleanup --approve <fingerprint>
+orca plugin update coziboy.session-cleanup                                # after new commits are pushed
+```
+
+It installs as `coziboy.session-cleanup`. Orca takes the `coziboy.` prefix from the GitHub owner.
+
+To work on it locally, load the folder instead. A development folder overrides the installed
+copy, and Orca names it `local.session-cleanup`:
+
+```sh
 orca plugin dev load /path/to/orca-session-cleanup --approve <fingerprint>
-# or: orca plugin install <folder>
+orca plugin dev unload /path/to/orca-session-cleanup                     # back to the installed copy
 ```
 
 For scripts, `orca plugin dev request <dir> runNow` does the same as the palette command.
