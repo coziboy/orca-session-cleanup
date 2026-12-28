@@ -196,7 +196,9 @@ test('draws the popover page, with titles escaped', () => {
   const { html } = popupPage({ workers, busyCount: 0, memory: null })
   assert.ok(html.includes('&lt;img src=x&gt;') && !html.includes('<img'))
   assert.ok(html.includes('Close 1 idle session<') && html.includes('5m'))
-  assert.ok(!popupPage({ workers: [], busyCount: 2, memory: null }).html.includes('class="close"'))
+  const empty = popupPage({ workers: [], busyCount: 2, memory: null }).html
+  assert.ok(!empty.includes('class="close"'))
+  for (const page of [html, empty]) assert.ok(page.includes('Chats that are already stopped are not listed.'))
 })
 
 /** Runs the closeIdle command against a fake Orca; `whileOpen` acts while the popover is open. */

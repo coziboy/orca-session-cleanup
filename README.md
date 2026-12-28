@@ -25,6 +25,7 @@ It works for every agent kind (Claude, Codex, Gemini, ...).
   timer and the `bots` setting, and lists chats even when `chatIdleMinutes` is 0. Agent tabs and
   chats close; bots go to sleep, which stops their processes and keeps the conversation. A bot is
   listed only when it has a live process, no busy agent, and no terminal that is not an agent's.
+  Chats that are already stopped are not listed, though Orca's sidebar can still show them as done.
   Before closing it checks again, and skips whatever became busy meanwhile. Esc or a click elsewhere
   cancels. The palette command "Close idle sessions..." opens it too.
 - It writes every close and reset to the plugin log: `orca plugin logs coziboy.session-cleanup`.

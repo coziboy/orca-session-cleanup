@@ -129,13 +129,13 @@ export function popupPage(data: PopupData): { html: string; width: number; heigh
 <section class="usage">${usage}</section>
 ${n > 0 ? row('div', 'head', 'Name', 'Name', 'Idle for', 'Mem') : ''}
 <main>${list || '<div class="empty">No session is idle.</div>'}</main>
-${n > 0 ? `<footer><button class="close" onclick="document.title='close'">Close ${n === 1 ? '1 idle session' : `all ${n} idle sessions`}</button>${hasBots ? '<div class="note">Bots go to sleep and keep their conversation.</div>' : ''}</footer>` : ''}
+<footer>${n > 0 ? `<button class="close" onclick="document.title='close'">Close ${n === 1 ? '1 idle session' : `all ${n} idle sessions`}</button>` : ''}${hasBots ? '<div class="note">Bots go to sleep and keep their conversation.</div>' : ''}<div class="note">Chats that are already stopped are not listed.</div></footer>
 <script>addEventListener('keydown',e=>{if(e.key==='Escape')document.title='cancel'});addEventListener('contextmenu',e=>e.preventDefault())
 const hand=on=>{if(!/^(close|cancel)$/.test(document.title))document.title=on?'hand':''}
 addEventListener('mouseover',e=>hand(!!e.target.closest('button,summary')));document.documentElement.addEventListener('mouseleave',()=>hand(false))</script>`
 
   const usageHeight = memory ? 104 : 41
-  const listHeight = n > 0 ? ROW + 8 + (n + groups.size) * ROW + 53 + (hasBots ? 28 : 0) : 84
+  const listHeight = n > 0 ? ROW + 8 + (n + groups.size) * ROW + 81 + (hasBots ? 28 : 0) : 133
   return { html, width: WIDTH, height: Math.min(MAX_HEIGHT, 43 + usageHeight + listHeight) }
 }
 
