@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "session-cleanup",
   "name": "Session Cleanup",
-  "version": "0.1.0",
-  "description": "Frees memory: closes finished, idle agent tabs in project workspaces and starts new Home Chats for idle bots.",
+  "version": "0.2.0",
+  "description": "Frees memory: closes finished, idle agent tabs and chats, optionally sleeps idle workspaces, and starts new Home Chats for idle bots.",
   "engines": {
     "orca": ">=1.4.248"
   },
@@ -11,22 +11,78 @@
   "pluginApi": 1,
   "main": "src/worker.ts",
   "capabilities": [
-    { "kind": "settings:own" },
-    { "kind": "storage:own" },
-    { "kind": "notifications:show" }
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "notifications:show"
+    }
   ],
   "contributes": {
     "commands": [
-      { "id": "session-cleanup.runNow", "title": "Close finished sessions now" }
+      {
+        "id": "session-cleanup.runNow",
+        "title": "Close finished sessions now"
+      }
     ],
     "statusBarItems": [
-      { "id": "status", "icon": "zap", "tooltip": "Session Cleanup: close finished sessions now", "command": "session-cleanup.runNow" }
+      {
+        "id": "status",
+        "icon": "zap",
+        "tooltip": "Session Cleanup: close finished sessions now",
+        "command": "session-cleanup.runNow"
+      }
     ],
     "settings": [
-      { "key": "tabIdleMinutes", "title": "Close finished agent tabs after this many idle minutes (0 = off)", "type": "integer", "default": 30, "minimum": 0 },
-      { "key": "botChatsEnabled", "title": "Start a new Home Chat for idle bots", "type": "boolean", "default": false },
-      { "key": "botIdleMinutes", "title": "Reset a bot's Home Chat after this many idle minutes (0 = off)", "type": "integer", "default": 120, "minimum": 0 },
-      { "key": "bots", "title": "Bots to include (comma-separated names; empty = all bots)", "type": "string", "default": "" }
+      {
+        "key": "tabIdleMinutes",
+        "title": "Agent tabs: idle minutes",
+        "description": "Close a terminal agent tab once its agent is done and idle this long. 0 turns it off.",
+        "type": "integer",
+        "default": 30,
+        "minimum": 0
+      },
+      {
+        "key": "chatIdleMinutes",
+        "title": "Chats: idle minutes",
+        "description": "Close a finished chat once it is idle this long. A chat you reopen gets the full time again. 0 turns it off.",
+        "type": "integer",
+        "default": 60,
+        "minimum": 0
+      },
+      {
+        "key": "workspaceSleepMinutes",
+        "title": "Workspaces: idle minutes",
+        "description": "Sleep a workspace once all its agents are done and idle this long. 0 turns it off.",
+        "type": "integer",
+        "default": 0,
+        "minimum": 0
+      },
+      {
+        "key": "botChatsEnabled",
+        "title": "Bots: start new Home Chats",
+        "description": "Start a new Home Chat for a bot whose agents are all done and idle. The old chat stays in history.",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "botIdleMinutes",
+        "title": "Bots: idle minutes",
+        "description": "How long a bot must be idle before its Home Chat is reset. 0 turns it off.",
+        "type": "integer",
+        "default": 120,
+        "minimum": 0
+      },
+      {
+        "key": "bots",
+        "title": "Bots: only these",
+        "description": "Comma-separated bot names. Leave empty for all bots.",
+        "type": "string",
+        "default": ""
+      }
     ]
   }
 }

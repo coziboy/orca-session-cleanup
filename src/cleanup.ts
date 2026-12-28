@@ -34,6 +34,40 @@ export interface Settings {
   botChatsEnabled: boolean
   botIdleMinutes: number
   bots: string[] // empty = all bots
+  chatIdleMinutes: number
+  workspaceSleepMinutes: number
+}
+
+/** A row of `orca agent list --json`. */
+export interface AgentRow {
+  orcaSessionId?: string | null
+  kind: 'chat' | 'terminal' | string
+  agent?: string | null
+  state: AgentState | string
+  worktreeId: string
+  workspace?: string
+  title?: string | null
+  updatedAt?: number | null
+}
+
+export interface ChatTarget {
+  kind: 'chat'
+  sessionId: string
+  workspace: string
+  agent: string
+  title: string
+  idleMinutes: number
+  /** Last activity (ms), used to work out when it becomes due. */
+  lastAt: number
+}
+
+export interface WorkspaceTarget {
+  kind: 'workspace'
+  worktreeId: string
+  workspace: string
+  idleMinutes: number
+  /** Last activity (ms), used to work out when it becomes due. */
+  lastAt: number
 }
 
 export interface TabTarget {
@@ -43,17 +77,37 @@ export interface TabTarget {
   workspace: string
   agent: string
   idleMinutes: number
+  /** Last activity (ms), used to work out when it becomes due. */
+  lastAt: number
 }
 
 export interface BotTarget {
   kind: 'bot'
   bot: string
   idleMinutes: number
+  /** Last activity (ms), used to work out when it becomes due. */
+  lastAt: number
 }
 
-const BUSY = new Set(['working', 'blocked', 'waiting'])
+/**
+ * When the plugin first saw each tab (by tab id) or chat (by session id) open. A reopened chat or
+ * tab still carries its old activity time; counting from when it appeared gives it a full timer.
+ */
+export type FirstSeen = Record<string, number>
 
-/** Chats are structured sessions; they have no terminal and no API to close them. */
+/**
+ * Updates the first-seen map from the ids open now: ids already known keep their time, new ids get
+ * `now`, and ids no longer open are dropped (so reopening them later counts as new again).
+ * `prev` null = the first look since start; ids open then get `since`, so the plugin start
+ * itself does not reset every timer.
+ */
+export function updateSeen(prev: FirstSeen | null, open: string[], since: number, now: number): FirstSeen {
+  const next: FirstSeen = {}
+  for (const id of open) next[id] = prev === null ? since : (prev[id] ?? now)
+  return next
+}
+
+/** Chats are structured sessions; they have no terminal. */
 export const isChatPane = (paneKey: string): boolean => paneKey.startsWith('structured-agent-session-')
 
 /** Last moment anything happened to this agent (status change or update). */
@@ -76,7 +130,8 @@ export function pickTabs(
   worktrees: PsWorktree[],
   terminals: TerminalRow[],
   now: number,
-  idleMinutes: number | null
+  idleMinutes: number | null,
+  seen: FirstSeen = {}
 ): TabTarget[] {
   const byPane = new Map<string, TerminalRow>()
   for (const t of terminals) byPane.set(`${t.tabId}:${t.leafId}`, t)
@@ -98,7 +153,7 @@ export function pickTabs(
       if (isChatPane(a.paneKey) || !allDone(a)) continue
       const term = byPane.get(a.paneKey)
       if (!term || busyTabs.has(term.tabId) || seenTabs.has(term.tabId)) continue
-      const last = Math.max(lastActivity(a), term.lastOutputAt ?? 0)
+      const last = Math.max(lastActivity(a), term.lastOutputAt ?? 0, seen[term.tabId] ?? 0)
       const idle = (now - last) / 60000
       if (idleMinutes !== null && idle < idleMinutes) continue
       seenTabs.add(term.tabId)
@@ -108,7 +163,8 @@ export function pickTabs(
         tabId: term.tabId,
         workspace: w.displayName,
         agent: a.agentType ?? 'agent',
-        idleMinutes: Math.floor(idle)
+        idleMinutes: Math.floor(idle),
+        lastAt: last
       })
     }
   }
@@ -142,7 +198,59 @@ export function pickBots(
     const last = Math.max(...agents.map(lastActivity))
     const idle = (now - last) / 60000
     if (idleMinutes !== null && idle < idleMinutes) continue
-    out.push({ kind: 'bot', bot: w.bot, idleMinutes: Math.floor(idle) })
+    out.push({ kind: 'bot', bot: w.bot, idleMinutes: Math.floor(idle), lastAt: last })
+  }
+  return out
+}
+
+/**
+ * Chats to close: done chats (any agent kind) in project workspaces, idle for `idleMinutes`
+ * (null = ignore the timer). Bot homes are left to the bot reset. `keep` names session ids
+ * never to close (this plugin's caller, for example).
+ */
+export function pickChats(
+  rows: AgentRow[],
+  worktrees: PsWorktree[],
+  now: number,
+  idleMinutes: number | null,
+  keep: string[] = [],
+  seen: FirstSeen = {}
+): ChatTarget[] {
+  const botHomes = new Set(worktrees.filter((w) => w.botHome).map((w) => w.worktreeId))
+  const out: ChatTarget[] = []
+  for (const r of rows) {
+    if (r.kind !== 'chat' || r.state !== 'done' || !r.orcaSessionId) continue
+    if (botHomes.has(r.worktreeId) || keep.includes(r.orcaSessionId)) continue
+    const last = Math.max(r.updatedAt ?? now, seen[r.orcaSessionId] ?? 0)
+    const idle = (now - last) / 60000
+    if (idleMinutes !== null && idle < idleMinutes) continue
+    out.push({
+      kind: 'chat',
+      sessionId: r.orcaSessionId,
+      workspace: r.workspace ?? r.worktreeId,
+      agent: r.agent ?? 'agent',
+      title: r.title ?? '',
+      idleMinutes: Math.floor(idle),
+      lastAt: last
+    })
+  }
+  return out
+}
+
+/**
+ * Workspaces to sleep: project workspaces (not bot homes) with at least one agent, where every
+ * agent is done and idle for `idleMinutes` (null = ignore the timer).
+ */
+export function pickWorkspaces(worktrees: PsWorktree[], now: number, idleMinutes: number | null): WorkspaceTarget[] {
+  const out: WorkspaceTarget[] = []
+  for (const w of worktrees) {
+    if (w.botHome) continue
+    const agents = w.agents ?? []
+    if (agents.length === 0 || !agents.every(allDone)) continue
+    const last = Math.max(...agents.map(lastActivity))
+    const idle = (now - last) / 60000
+    if (idleMinutes !== null && idle < idleMinutes) continue
+    out.push({ kind: 'workspace', worktreeId: w.worktreeId, workspace: w.displayName, idleMinutes: Math.floor(idle), lastAt: last })
   }
   return out
 }
@@ -153,4 +261,61 @@ export function parseBots(value: unknown): string[] {
     .split(/[,\n]/)
     .map((s) => s.trim())
     .filter(Boolean)
+}
+
+export type Job = 'tabs' | 'chats' | 'sleep' | 'bots'
+
+/** Each job's interval in minutes: the job checks once every N minutes, with N its idle timer (0 = off). */
+export function jobIntervals(settings: Settings): Record<Job, number> {
+  return {
+    tabs: settings.tabIdleMinutes,
+    chats: settings.chatIdleMinutes,
+    sleep: settings.workspaceSleepMinutes,
+    bots: settings.botChatsEnabled ? settings.botIdleMinutes : 0
+  }
+}
+
+export interface Schedule {
+  since: number
+  lastRuns: Partial<Record<Job, number>>
+  /** Earliest time a known candidate reaches its idle timer, per job. */
+  nextAt: Partial<Record<Job, number>>
+}
+
+/** When each job is next due: N minutes after its last check, or earlier when a known candidate gets there first. */
+function dueAt(settings: Settings, schedule: Schedule): Partial<Record<Job, number>> {
+  const intervals = jobIntervals(settings)
+  const out: Partial<Record<Job, number>> = {}
+  for (const job of Object.keys(intervals) as Job[]) {
+    const n = intervals[job]
+    if (n <= 0) continue
+    out[job] = Math.min((schedule.lastRuns[job] ?? schedule.since) + n * 60000, schedule.nextAt[job] ?? Infinity)
+  }
+  return out
+}
+
+/** Jobs that are due at `now`. */
+export function dueJobs(settings: Settings, schedule: Schedule, now: number): Job[] {
+  const at = dueAt(settings, schedule)
+  return (Object.keys(at) as Job[]).filter((job) => now >= at[job]!)
+}
+
+/** The next moment any job is due (Infinity when every job is off). */
+export function nextWake(settings: Settings, schedule: Schedule): number {
+  return Math.min(Infinity, ...Object.values(dueAt(settings, schedule)))
+}
+
+/**
+ * Splits candidates (picked with the timer off) into those idle for `minutes` now and the
+ * time the next of the rest gets there (undefined when there is none).
+ */
+export function splitDue<T extends { lastAt: number }>(all: T[], now: number, minutes: number): { ready: T[]; nextAt?: number } {
+  const ready: T[] = []
+  let nextAt: number | undefined
+  for (const t of all) {
+    const at = t.lastAt + minutes * 60000
+    if (at <= now) ready.push(t)
+    else nextAt = Math.min(nextAt ?? Infinity, at)
+  }
+  return { ready, nextAt }
 }

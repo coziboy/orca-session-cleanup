@@ -1,5 +1,5 @@
 import { assert, test } from 'orca/testing'
-import { parseBots, pickBots, pickTabs, type PsWorktree, type TerminalRow } from './cleanup'
+import { dueJobs, nextWake, parseBots, splitDue, updateSeen, pickBots, pickChats, pickTabs, pickWorkspaces, type AgentRow, type PsWorktree, type TerminalRow } from './cleanup'
 
 const MIN = 60_000
 const NOW = 1_000 * MIN
@@ -62,7 +62,7 @@ test('recent terminal output counts as activity', () => {
 })
 
 test('resets only idle done bots, honouring the include list', () => {
-  const settings = { tabIdleMinutes: 30, botChatsEnabled: true, botIdleMinutes: 120, bots: [] }
+  const settings = { tabIdleMinutes: 30, botChatsEnabled: true, botIdleMinutes: 120, bots: [], chatIdleMinutes: 60, workspaceSleepMinutes: 0 }
   assert.deepEqual(
     pickBots(worktrees, settings, NOW, 120).map((b) => b.bot),
     ['Bot A']
@@ -84,4 +84,80 @@ test('resets only idle done bots, honouring the include list', () => {
 test('parses the bot list setting', () => {
   assert.deepEqual(parseBots(' SG PR Review, SG Sprint To-Do ,,'), ['SG PR Review', 'SG Sprint To-Do'])
   assert.deepEqual(parseBots(''), [])
+})
+
+const chat = (id: string, state: string, at: number, worktreeId = 'w1', agent = 'claude'): AgentRow => ({
+  orcaSessionId: id,
+  kind: 'chat',
+  agent,
+  state,
+  worktreeId,
+  workspace: worktreeId,
+  updatedAt: at
+})
+
+test('closes done chats idle past the timer, any agent, never in bot homes', () => {
+  const rows: AgentRow[] = [
+    chat('c1', 'done', NOW - 90 * MIN),
+    chat('c2', 'done', NOW - 10 * MIN, 'w1', 'codex'),
+    chat('c3', 'working', NOW - 90 * MIN),
+    chat('c4', 'done', NOW - 900 * MIN, 'b1'), // bot home
+    { ...chat('t', 'done', NOW - 90 * MIN), kind: 'terminal' }
+  ]
+  assert.deepEqual(pickChats(rows, worktrees, NOW, 60).map((c) => c.sessionId), ['c1'])
+  assert.deepEqual(pickChats(rows, worktrees, NOW, null).map((c) => c.sessionId), ['c1', 'c2'])
+  assert.deepEqual(pickChats(rows, worktrees, NOW, null, ['c1']).map((c) => c.sessionId), ['c2'])
+})
+
+test('sleeps only project workspaces whose agents are all done and idle', () => {
+  const ws: PsWorktree[] = [
+    { worktreeId: 'a', displayName: 'A', path: '/a', agents: [agent('t1:l1', 'done', NOW - 200 * MIN)] },
+    { worktreeId: 'b', displayName: 'B', path: '/b', agents: [agent('t1:l1', 'done', NOW - 10 * MIN)] },
+    { worktreeId: 'c', displayName: 'C', path: '/c', agents: [] },
+    worktrees[0] // has busy agents
+  ]
+  assert.deepEqual(pickWorkspaces([...ws, worktrees[1]], NOW, 120).map((w) => w.worktreeId), ['a'])
+  assert.deepEqual(pickWorkspaces(ws, NOW, null).map((w) => w.worktreeId), ['a', 'b'])
+})
+
+test('each job checks once every N minutes, N being its idle timer', () => {
+  const settings = { tabIdleMinutes: 30, botChatsEnabled: false, botIdleMinutes: 120, bots: [], chatIdleMinutes: 60, workspaceSleepMinutes: 0 }
+  const start = NOW
+  const sched = (lastRuns = {}, nextAt = {}) => ({ since: start, lastRuns, nextAt })
+  assert.deepEqual(dueJobs(settings, sched(), start + 29 * MIN), [])
+  assert.deepEqual(dueJobs(settings, sched(), start + 30 * MIN), ['tabs'])
+  assert.deepEqual(dueJobs(settings, sched({ tabs: start + 30 * MIN }), start + 45 * MIN), [])
+  assert.deepEqual(dueJobs(settings, sched({ tabs: start + 30 * MIN }), start + 60 * MIN), ['tabs', 'chats'])
+  // Off timers (0) and disabled bots never run.
+  assert.deepEqual(dueJobs({ ...settings, botChatsEnabled: true }, sched(), start + 120 * MIN), ['tabs', 'chats', 'bots'])
+  // A known candidate due before the next regular check wakes the job early.
+  const early = sched({ tabs: start + 30 * MIN }, { tabs: start + 41 * MIN })
+  assert.deepEqual(dueJobs(settings, early, start + 41 * MIN), ['tabs'])
+  assert.equal(nextWake(settings, early), start + 41 * MIN)
+  assert.equal(nextWake({ ...settings, tabIdleMinutes: 0, chatIdleMinutes: 0 }, sched()), Infinity)
+})
+
+test('splits candidates into ready now and when the next one is due', () => {
+  const all = [{ lastAt: NOW - 40 * MIN }, { lastAt: NOW - 10 * MIN }, { lastAt: NOW - 25 * MIN }]
+  const { ready, nextAt } = splitDue(all, NOW, 30)
+  assert.deepEqual(ready, [all[0]])
+  assert.equal(nextAt, NOW + 5 * MIN)
+  assert.equal(splitDue([all[0]], NOW, 30).nextAt, undefined)
+})
+
+test('a reopened chat or tab gets a full timer from when it was first seen', () => {
+  const start = NOW - 100 * MIN
+  // First look: everything open counts from plugin start, not from now.
+  let seen = updateSeen(null, ['c1'], start, NOW - 50 * MIN)
+  assert.deepEqual(seen, { c1: start })
+  // c1 closed, then reopened later: it is new again.
+  seen = updateSeen(seen, [], start, NOW - 20 * MIN)
+  seen = updateSeen(seen, ['c1'], start, NOW - 5 * MIN)
+  assert.deepEqual(seen, { c1: NOW - 5 * MIN })
+  const rows: AgentRow[] = [chat('c1', 'done', NOW - 900 * MIN)]
+  assert.deepEqual(pickChats(rows, worktrees, NOW, 60, [], seen), [])
+  const late = pickChats(rows, worktrees, NOW + 55 * MIN, 60, [], seen)
+  assert.equal(late.length, 1)
+  // Same for tabs, keyed by tab id.
+  assert.deepEqual(pickTabs(worktrees, terminals, NOW, 30, { t1: NOW - 5 * MIN }), [])
 })

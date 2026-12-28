@@ -9,6 +9,11 @@ It works for every agent kind (Claude, Codex, Gemini, ...).
   nothing has happened for `tabIdleMinutes`. "Nothing has happened" means no status change and no
   terminal output. Closing is the same as `orca terminal close --terminal <handle> --tab`. It
   skips bot homes. It keeps a tab if any agent in it is `working`, `blocked` or `waiting`.
+- **Chats in project workspaces.** Closes a chat (any agent kind) when it is `done` and has not
+  changed for `chatIdleMinutes`. This is the same as clicking the chat tab's close button: the
+  agent process stops and the chat stays in Session History. It skips bot homes.
+- **Idle workspaces** (off by default). Sleeps a project workspace when all its agents are `done`
+  and idle for `workspaceSleepMinutes`.
 - **Bot Home Chats** (off by default). Starts a new Home Chat for a bot when all its agents are
   `done` and idle for `botIdleMinutes`. This is the same as `orca bot new-chat --bot <name>`. The
   old chat stays in history. It never resets a bot whose chat is working, blocked or waiting.
@@ -18,13 +23,23 @@ It works for every agent kind (Claude, Codex, Gemini, ...).
   agents.
 - It writes every close and reset to the plugin log: `orca plugin logs coziboy.session-cleanup`.
 
-It checks once a minute.
+Each step runs on its own schedule: it checks once every N minutes, where N is that step's timer
+(for example every 30 minutes for `tabIdleMinutes = 30`), and closes what has been idle for at
+least N minutes. When a check sees a done tab or chat that is not idle long enough yet, it wakes
+again right when that one reaches N, so nothing waits for the next regular check. The first check
+comes N minutes after the plugin starts.
+
+A reopened chat or tab gets a full timer. Its own activity time is still old, so the plugin also
+counts from when it first saw it open: reopen an old chat to resume it, and it stays at least N
+minutes. Tabs and chats open when the plugin starts count from the start.
 
 ## Settings (Settings → Plugins → Session Cleanup)
 
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `tabIdleMinutes` | 30 | Idle minutes before it closes a finished agent tab. `0` turns this off. |
+| `chatIdleMinutes` | 60 | Idle minutes before it closes a finished chat. `0` turns this off. |
+| `workspaceSleepMinutes` | 0 | Idle minutes before it sleeps a workspace whose agents are all done. `0` turns this off. |
 | `botChatsEnabled` | false | Turns on bot Home Chat resets. |
 | `botIdleMinutes` | 120 | Idle minutes before it resets a bot's Home Chat. `0` turns this off. |
 | `bots` | empty | Bot names, separated by commas, that may be reset. Empty means all bots. |
@@ -40,6 +55,13 @@ API. So the worker runs the Orca CLI through `child_process.execFile`:
 - `orca terminal list --json` maps an agent pane (`tabId:leafId`) to a terminal handle.
 - `orca terminal close --terminal <handle> --tab` closes a tab.
 - `orca bot new-chat --bot <name>` resets a bot's Home Chat.
+
+Chats and workspace sleep have no CLI verb yet (`orca chat close` is PR stablyai/orca#49409), so
+`src/runtime.ts` calls the local runtime RPC the way the CLI does: one JSON line with the token
+from `~/Library/Application Support/orca/orca-runtime.json` over its unix socket, for
+`agentSession.close { sessionId }` and `worktree.sleep { worktree }`. This is an internal API
+and can change with any Orca update. `agentSession.close` replies ok even when nothing closed,
+so the worker lists the chats again and logs any that are still open.
 
 It looks for the CLI at `$ORCA_CLI`, then in `/Applications/Orca.app/Contents/Resources/bin/orca`,
 then in `~/Applications/...`, then on `PATH`.
