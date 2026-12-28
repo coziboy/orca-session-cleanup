@@ -8,28 +8,39 @@ import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import type { OrcaWorkerApi } from 'orca/worker'
 import {
+  countBusy,
   dueJobs,
   nextWake,
   parseBots,
   pickBots,
   pickChats,
+  pickIdleWorkers,
   pickTabs,
   pickWorkspaces,
   splitDue,
+  stillIdle,
   updateSeen,
   type AgentRow,
+  type BotAgentTarget,
+  type ChatTarget,
   type FirstSeen,
+  type IdleWorker,
   type Job,
+  type MemorySnapshot,
   type PsWorktree,
   type Schedule,
   type Settings,
+  type TabTarget,
   type TerminalRow
 } from './cleanup'
+import { nativePopup, type Popup, type PopupData } from './popup'
 import { callRuntime, type RpcCaller } from './runtime'
 
 // Longest the scheduler sleeps, so settings changes are picked up. It reads settings only;
 // the CLI runs only when a job is due.
 const MAX_SLEEP_MS = 60_000
+// How often the hidden popover is drawn again.
+const DRAW_MS = 10_000
 const CANDIDATES = [
   process.env.ORCA_CLI,
   '/Applications/Orca.app/Contents/Resources/bin/orca',
@@ -87,6 +98,97 @@ export interface SeenState {
   chats: FirstSeen | null
 }
 
+type CloseCounts = Pick<RunResult, 'closedTabs' | 'closedChats' | 'errors'> & { sleptBots: number }
+
+const listAgents = async (run: Runner) => ((await run(['agent', 'list']))?.agents ?? []) as AgentRow[]
+
+async function closeTabs(orca: OrcaWorkerApi, run: Runner, tabs: TabTarget[], result: Omit<CloseCounts, 'sleptBots'>): Promise<void> {
+  for (const t of tabs) {
+    try {
+      await run(['terminal', 'close', '--terminal', t.handle, '--tab'])
+      result.closedTabs++
+      orca.log(`closed tab: ${t.agent} in "${t.workspace}" (${t.handle}, done, idle ${t.idleMinutes} min)`)
+    } catch (e) {
+      result.errors++
+      orca.log(`failed to close tab ${t.handle} in "${t.workspace}": ${(e as Error).message}`)
+    }
+  }
+}
+
+async function closeChats(orca: OrcaWorkerApi, run: Runner, rpc: RpcCaller, chats: ChatTarget[], result: Omit<CloseCounts, 'sleptBots'>): Promise<void> {
+  if (chats.length === 0) return
+  for (const c of chats) {
+    try {
+      await rpc('agentSession.close', { sessionId: c.sessionId })
+    } catch (e) {
+      result.errors++
+      orca.log(`failed to close chat ${c.sessionId} in "${c.workspace}": ${(e as Error).message}`)
+    }
+  }
+  // agentSession.close answers ok even when nothing closed, so check the list again.
+  const open = new Set((await listAgents(run)).map((r) => r.orcaSessionId))
+  for (const c of chats) {
+    if (open.has(c.sessionId)) {
+      result.errors++
+      orca.log(`chat ${c.sessionId} in "${c.workspace}" is still open after close`)
+    } else {
+      result.closedChats++
+      orca.log(`closed chat: ${c.agent} "${c.title}" in "${c.workspace}" (${c.sessionId}, done, idle ${c.idleMinutes} min)`)
+    }
+  }
+}
+
+/** Sleeps each listed bot once: its processes stop, its conversation stays and resumes on wake. */
+async function sleepBots(orca: OrcaWorkerApi, rpc: RpcCaller, agents: BotAgentTarget[], result: CloseCounts): Promise<void> {
+  for (const id of new Set(agents.map((a) => a.worktreeId))) {
+    const members = agents.filter((a) => a.worktreeId === id)
+    const name = members[0].workspace
+    try {
+      const r = await rpc('worktree.sleep', { worktree: id.startsWith('folder:') ? id : `id:${id}` })
+      if (r?.chatFailed) throw new Error('a chat did not stop')
+      result.sleptBots++
+      orca.log(`slept bot "${name}" (${members.length} agent(s), done)`)
+    } catch (e) {
+      result.errors++
+      orca.log(`failed to sleep bot "${name}": ${(e as Error).message}`)
+    }
+  }
+}
+
+/** All idle workers now, whatever the timers and settings say, and how many agents are busy. */
+async function listIdleWorkers(orca: OrcaWorkerApi, run: Runner): Promise<PopupData> {
+  const [ps, tl, rows, snapshot] = await Promise.all([run(['worktree', 'ps']), run(['terminal', 'list']), listAgents(run), readMemory(orca, run)])
+  const worktrees = (ps?.worktrees ?? []) as PsWorktree[]
+  const terminals = (tl?.terminals ?? []) as TerminalRow[]
+  return {
+    workers: pickIdleWorkers(worktrees, terminals, rows, Date.now(), snapshot),
+    busyCount: countBusy(rows),
+    memory: snapshot && { totalBytes: snapshot.totalMemory, hostBytes: snapshot.host.totalMemory }
+  }
+}
+
+// The read-only CLI calls the popover needs, as runtime RPC methods with the same reply.
+const RPC_READS: Record<string, string> = {
+  'worktree ps': 'worktree.ps',
+  'terminal list': 'terminal.list',
+  'agent list': 'agent.list',
+  'diagnostics memory': 'diagnostics.memory'
+}
+
+/** Reads over RPC, which skips starting a CLI process per call (15 ms against 110). */
+const rpcReads = (rpc: RpcCaller): Runner => (args) => rpc(RPC_READS[args.join(' ')], {})
+
+/** Memory is only shown, so a failure leaves it out instead of blocking the popover. */
+async function readMemory(orca: OrcaWorkerApi, run: Runner): Promise<MemorySnapshot | null> {
+  try {
+    const m = (await run(['diagnostics', 'memory'])) as MemorySnapshot | undefined
+    return m?.host?.totalMemory ? m : null
+  } catch (e) {
+    orca.log(`cannot read memory use: ${(e as Error).message}`)
+    return null
+  }
+}
+
 /**
  * One cleanup pass. `force` (run now) ignores the idle timers (still only done agents).
  * Otherwise only the jobs in `jobs` run: the scheduler passes the ones whose N-minute check is due.
@@ -128,21 +230,11 @@ export async function cleanup(
       tabs = split.ready
       result.nextAt.tabs = split.nextAt
     }
-    for (const t of tabs) {
-      try {
-        await run(['terminal', 'close', '--terminal', t.handle, '--tab'])
-        result.closedTabs++
-        orca.log(`closed tab: ${t.agent} in "${t.workspace}" (${t.handle}, done, idle ${t.idleMinutes} min)`)
-      } catch (e) {
-        result.errors++
-        orca.log(`failed to close tab ${t.handle} in "${t.workspace}": ${(e as Error).message}`)
-      }
-    }
+    await closeTabs(orca, run, tabs, result)
   }
 
   if (doChats) {
-    const listChats = async () => ((await run(['agent', 'list']))?.agents ?? []) as AgentRow[]
-    const rows = await listChats()
+    const rows = await listAgents(run)
     if (seen) {
       const ids = rows.filter((r) => r.kind === 'chat' && r.orcaSessionId).map((r) => r.orcaSessionId as string)
       seen.chats = updateSeen(seen.chats, ids, seen.since, now)
@@ -153,27 +245,7 @@ export async function cleanup(
       targets = split.ready
       result.nextAt.chats = split.nextAt
     }
-    for (const c of targets) {
-      try {
-        await rpc('agentSession.close', { sessionId: c.sessionId })
-      } catch (e) {
-        result.errors++
-        orca.log(`failed to close chat ${c.sessionId} in "${c.workspace}": ${(e as Error).message}`)
-      }
-    }
-    // agentSession.close answers ok even when nothing closed, so check the list again.
-    if (targets.length > 0) {
-      const open = new Set((await listChats()).map((r) => r.orcaSessionId))
-      for (const c of targets) {
-        if (open.has(c.sessionId)) {
-          result.errors++
-          orca.log(`chat ${c.sessionId} in "${c.workspace}" is still open after close`)
-        } else {
-          result.closedChats++
-          orca.log(`closed chat: ${c.agent} "${c.title}" in "${c.workspace}" (${c.sessionId}, done, idle ${c.idleMinutes} min)`)
-        }
-      }
-    }
+    await closeChats(orca, run, rpc, targets, result)
   }
 
   if (doSleep) {
@@ -221,7 +293,7 @@ export async function cleanup(
   return result
 }
 
-export default function activate(orca: OrcaWorkerApi, run: Runner = runOrca, rpc: RpcCaller = callRuntime): void {
+export default function activate(orca: OrcaWorkerApi, run: Runner = runOrca, rpc: RpcCaller = callRuntime, popup: Popup = nativePopup((ms) => orca.log(`popover shown ${ms} ms after the plugin got the click`))): void {
   let busy = false
   // Schedule: each job checks once every N minutes (N = its idle timer), counted from activation,
   // and also right when a candidate seen at the last check reaches N.
@@ -246,7 +318,7 @@ export default function activate(orca: OrcaWorkerApi, run: Runner = runOrca, rpc
       const r = await cleanup(orca, run, rpc, force, jobs, settings, force ? undefined : seen)
       for (const j of jobs ?? []) if (r.nextAt[j] !== undefined) schedule.nextAt[j] = r.nextAt[j]
       const text = `cleanup: ${r.closedTabs} tabs, ${r.closedChats} chats, ${r.sleptWorkspaces} workspaces, ${r.resetBots} bot chats`
-      await orca.host.call('statusBar.update', { id: 'status', tooltip: `Session Cleanup — last run ${new Date().toLocaleTimeString()}: ${text}` }).catch(() => {})
+      await orca.host.call('statusBar.update', { id: 'cleanup', tooltip: `Show idle sessions. Last run ${new Date().toLocaleTimeString()}: ${text}` }).catch(() => {})
       return r
     } catch (e) {
       orca.log(`cleanup failed: ${(e as Error).message}`)
@@ -266,7 +338,75 @@ export default function activate(orca: OrcaWorkerApi, run: Runner = runOrca, rpc
     return msg
   }
 
+  const notify = async (body: string) => {
+    orca.log(`close idle: ${body}`)
+    await orca.host.call('notifications.show', { title: 'Session Cleanup', body }).catch(() => {})
+  }
+
+  // The popover is drawn ahead of the click, from data at most DRAW_MS old. "Close all" checks again.
+  let popupOpen = false
+  let drawn: IdleWorker[] = []
+  let drawnAt = 0
+  const draw = async (read: Runner) => {
+    const data = await listIdleWorkers(orca, read)
+    // Never change the page under an open popover: `drawn` must be what the person sees.
+    if (popupOpen || stopped) return
+    drawn = data.workers
+    drawnAt = Date.now()
+    popup.draw(data)
+  }
+  const drawAhead = async () => {
+    // Over RPC only: without it, a click loads the data through the CLI instead.
+    if (!popupOpen && !busy) await draw(rpcReads(rpc)).catch(() => {})
+    if (!stopped) drawTimer = setTimeout(() => void drawAhead(), DRAW_MS)
+  }
+
+  let ignoreClickUntil = 0
+  const closeIdle = async (): Promise<void> => {
+    if (popupOpen) return
+    // The click on the button that dismissed the popover also sends its command: do not reopen.
+    const ignored = Date.now() < ignoreClickUntil
+    ignoreClickUntil = 0
+    if (ignored) return
+    try {
+      if (Date.now() - drawnAt > 2 * DRAW_MS) await draw(rpcReads(rpc)).catch(() => draw(run))
+      if (popupOpen) return
+      popupOpen = true
+      const workers = drawn
+      const answer = await popup.ask()
+      if (answer === 'button') ignoreClickUntil = Date.now() + 1000
+      if (answer !== 'close' || workers.length === 0) return
+      drawnAt = 0
+      // A scheduled pass may be closing things right now; let it finish first.
+      while (busy) await new Promise<void>((resolve) => setTimeout(resolve, 200))
+      if (stopped) return
+      busy = true
+      try {
+        // The popover may have been open for a while: skip workers that got busy or closed meanwhile.
+        const targets = stillIdle(workers, (await listIdleWorkers(orca, run)).workers)
+        const r: CloseCounts = { closedTabs: 0, closedChats: 0, sleptBots: 0, errors: 0 }
+        await closeTabs(orca, run, targets.filter((t): t is TabTarget => t.kind === 'tab'), r)
+        await closeChats(orca, run, rpc, targets.filter((t): t is ChatTarget => t.kind === 'chat'), r)
+        await sleepBots(orca, rpc, targets.filter((t): t is BotAgentTarget => t.kind === 'botAgent'), r)
+        const skipped = workers.length - targets.length
+        await notify(
+          `Closed ${r.closedTabs + r.closedChats} agent(s), put ${r.sleptBots} bot(s) to sleep${skipped ? `, skipped ${skipped} no longer idle` : ''}${r.errors ? `, ${r.errors} error(s): see plugin log` : ''}.`
+        )
+      } finally {
+        busy = false
+      }
+    } catch (e) {
+      if (!stopped) await notify(`Failed: ${(e as Error).message}`)
+    } finally {
+      popupOpen = false
+      // After closing, the drawn list is out of date: the next click must not show it.
+      if (drawnAt === 0) await draw(rpcReads(rpc)).catch(() => {})
+    }
+  }
+
   orca.commands.register('session-cleanup.runNow', runNow)
+  // Not awaited: the popover can stay open longer than Orca waits for a command.
+  orca.commands.register('session-cleanup.closeIdle', () => void closeIdle())
   // Same action for scripts: `orca plugin dev request <dir> runNow`.
   orca.panels.handle('runNow', runNow)
 
@@ -281,14 +421,20 @@ export default function activate(orca: OrcaWorkerApi, run: Runner = runOrca, rpc
     timer = setTimeout(() => void loop(), wait)
   }
   stopped = false
+  stopPopup = () => popup.stop()
+  void drawAhead()
   timer = setTimeout(() => void loop(), MAX_SLEEP_MS)
 }
 
 let timer: ReturnType<typeof setTimeout> | undefined
 let stopped = false
+let drawTimer: ReturnType<typeof setTimeout> | undefined
+let stopPopup = () => {}
 
 export function deactivate(): void {
   stopped = true
+  stopPopup()
+  clearTimeout(drawTimer)
   if (timer) clearTimeout(timer)
   timer = undefined
 }

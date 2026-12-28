@@ -18,9 +18,15 @@ It works for every agent kind (Claude, Codex, Gemini, ...).
   `done` and idle for `botIdleMinutes`. This is the same as `orca bot new-chat --bot <name>`. The
   old chat stays in history. It never resets a bot whose chat is working, blocked or waiting.
   After a reset, it waits for new activity before it resets that bot again.
-- **Command palette: "Close finished sessions now".** The status bar ⚡ item runs it too. It does
-  both steps (bots only when they are on) and ignores the timers. It still touches only `done`
+- **Command palette: "Close finished sessions now".** It does both steps (bots only when they are on) and ignores the timers. It still touches only `done`
   agents.
+- **Status bar: "Sessions".** Opens a popover above the button that lists every idle agent and bot, with
+  how long it has been idle and its memory, and one button to close them all. It ignores every
+  timer and the `bots` setting, and lists chats even when `chatIdleMinutes` is 0. Agent tabs and
+  chats close; bots go to sleep, which stops their processes and keeps the conversation. A bot is
+  listed only when it has a live process, no busy agent, and no terminal that is not an agent's.
+  Before closing it checks again, and skips whatever became busy meanwhile. Esc or a click elsewhere
+  cancels. The palette command "Close idle sessions..." opens it too.
 - It writes every close and reset to the plugin log: `orca plugin logs coziboy.session-cleanup`.
 
 Each step runs on its own schedule: it checks once every N minutes, where N is that step's timer
@@ -55,6 +61,16 @@ API. So the worker runs the Orca CLI through `child_process.execFile`:
 - `orca terminal list --json` maps an agent pane (`tabId:leafId`) to a terminal handle.
 - `orca terminal close --terminal <handle> --tab` closes a tab.
 - `orca bot new-chat --bot <name>` resets a bot's Home Chat.
+
+The plugin API has no popup either (panels open only in the right sidebar), so `src/popup.ts`
+opens a native macOS panel with a web view through `osascript`, styled like Orca's Resources
+popover. It works on macOS only. Memory comes from `orca diagnostics memory --json`.
+Starting a web view, or waking one that macOS suspended while hidden, is slow. So one helper runs
+with the plugin and keeps the popover drawn but fully transparent, and a click only makes it
+visible. The plugin redraws it every 10 s from the runtime RPC (the CLI is the fallback on a click),
+so the list can be 10 s old; "Close all" checks again first. The helper uses about 60 MB and stops
+with the plugin. The plugin log records how long the popover
+took to show once the plugin got the click.
 
 Chats and workspace sleep have no CLI verb yet (`orca chat close` is PR stablyai/orca#49409), so
 `src/runtime.ts` calls the local runtime RPC the way the CLI does: one JSON line with the token

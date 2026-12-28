@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "session-cleanup",
   "name": "Session Cleanup",
-  "version": "0.2.0",
+  "version": "0.4.0",
   "description": "Frees memory: closes finished, idle agent tabs and chats, optionally sleeps idle workspaces, and starts new Home Chats for idle bots.",
   "engines": {
     "orca": ">=1.4.248"
@@ -26,14 +26,19 @@
       {
         "id": "session-cleanup.runNow",
         "title": "Close finished sessions now"
+      },
+      {
+        "id": "session-cleanup.closeIdle",
+        "title": "Close idle sessions..."
       }
     ],
     "statusBarItems": [
       {
-        "id": "status",
-        "icon": "zap",
-        "tooltip": "Session Cleanup: close finished sessions now",
-        "command": "session-cleanup.runNow"
+        "id": "cleanup",
+        "text": "Sessions",
+        "icon": "pause",
+        "tooltip": "Show idle sessions (agents and bots) and close them all",
+        "command": "session-cleanup.closeIdle"
       }
     ],
     "settings": [

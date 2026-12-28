@@ -1,5 +1,7 @@
 import { assert, test } from 'orca/testing'
-import { dueJobs, nextWake, parseBots, splitDue, updateSeen, pickBots, pickChats, pickTabs, pickWorkspaces, type AgentRow, type PsWorktree, type TerminalRow } from './cleanup'
+import { countBusy, dueJobs, pickIdleWorkers, stillIdle, nextWake, parseBots, splitDue, updateSeen, pickBots, pickChats, pickTabs, pickWorkspaces, type AgentRow, type PsWorktree, type TerminalRow } from './cleanup'
+import { formatBytes, formatIdle, popupPage, type Answer, type Popup } from './popup'
+import activate, { deactivate } from './worker'
 
 const MIN = 60_000
 const NOW = 1_000 * MIN
@@ -160,4 +162,112 @@ test('a reopened chat or tab gets a full timer from when it was first seen', () 
   assert.equal(late.length, 1)
   // Same for tabs, keyed by tab id.
   assert.deepEqual(pickTabs(worktrees, terminals, NOW, 30, { t1: NOW - 5 * MIN }), [])
+})
+
+test('lists every idle worker, longest idle first, and counts the busy ones', () => {
+  const rows = [chat('c1', 'done', NOW - 20 * MIN), chat('c2', 'working', NOW), chat('c3', 'done', NOW - 900 * MIN, 'b1'), chat('c4', 'waiting', NOW, 'b1')]
+  const idle = pickIdleWorkers([worktrees[0]], terminals, rows.filter((r) => r.worktreeId === 'w1'), NOW)
+  assert.deepEqual(idle.map((w) => [w.kind === 'tab' ? w.tabId : w.kind === 'chat' ? w.sessionId : '', w.idleMinutes]), [['t1', 40], ['c1', 20], ['t2', 10]])
+  assert.equal(countBusy(rows), 2)
+  assert.deepEqual(stillIdle(idle.slice(0, 2), idle.slice(1)), [idle[1]])
+})
+
+test('adds memory: chats by session, tabs as the sum of their panes', () => {
+  const snapshot = {
+    totalMemory: 9,
+    host: { totalMemory: 10 },
+    worktrees: [{ sessions: [{ paneKey: 't1:l1', memory: 2 }, { paneKey: 't1:l2', memory: 3 }, { paneKey: null, memory: 9 }], chats: [{ agentSessionId: 'c1', memory: 4 }] }]
+  }
+  assert.deepEqual(pickIdleWorkers([worktrees[0]], terminals, [chat('c1', 'done', NOW)], NOW, snapshot).map((w) => w.memory), [5, undefined, 4])
+})
+
+test('lists idle bots with a live process, never busy, sleeping or terminal-holding ones', () => {
+  const names = (terms: TerminalRow[], live?: string[]) =>
+    pickIdleWorkers(worktrees.slice(1), terms, [], NOW, live ? { totalMemory: 9, host: { totalMemory: 10 }, worktrees: [{ chats: live.map((id) => ({ agentSessionId: id, memory: 7 })) }] } : null).map((w) => w.workspace)
+  assert.deepEqual(names([]), ['Bot A', 'Bot C']) // Bot B waits for an answer
+  assert.deepEqual(names([], ['c']), ['Bot C']) // Bot A has no process
+  assert.deepEqual(names([{ ...term('shell', 'l1'), worktreeId: 'b3' }]), ['Bot A']) // sleeping would kill the shell
+})
+
+test('draws the popover page, with titles escaped', () => {
+  assert.deepEqual([0, 59, 60, 1439, 1500].map(formatIdle), ['<1m', '59m', '1h 0m', '23h 59m', '1d 1h'])
+  assert.deepEqual([undefined, 103 * 1024 ** 2, 1.7 * 1024 ** 3].map(formatBytes), ['-', '103 MB', '1.7 GB'])
+  const workers = pickIdleWorkers([], [], [{ ...chat('c1', 'done', NOW - 5 * MIN), title: '<img src=x>' }], NOW)
+  const { html } = popupPage({ workers, busyCount: 0, memory: null })
+  assert.ok(html.includes('&lt;img src=x&gt;') && !html.includes('<img'))
+  assert.ok(html.includes('Close 1 idle session<') && html.includes('5m'))
+  assert.ok(!popupPage({ workers: [], busyCount: 2, memory: null }).html.includes('class="close"'))
+})
+
+/** Runs the closeIdle command against a fake Orca; `whileOpen` acts while the popover is open. */
+async function clickIdleWorkers(answer: Answer, whileOpen: (agents: AgentRow[]) => void = () => {}) {
+  const bot = { ...worktrees[3], agents: [agent('structured-agent-session-c:d', 'done', NOW), agent('structured-agent-session-e:f', 'done', NOW)] }
+  let agents = [chat('c1', 'done', Date.now() - 5 * MIN), chat('c2', 'done', Date.now())]
+  const closed: string[] = []
+  const notes: string[] = []
+  const commands: Record<string, () => unknown> = {}
+  let shown = 0
+  let asked = 0
+  const orca = {
+    log: () => {},
+    settings: { get: async () => ({}) },
+    storage: { get: async () => null, set: async () => {} },
+    commands: { register: (id: string, fn: () => unknown) => void (commands[id] = fn) },
+    panels: { handle: () => {} },
+    host: { call: async (_: string, p: { body: string }) => void notes.push(p.body) }
+  }
+  const run = async (args: string[]) => {
+    if (args[0] === 'agent') return { agents }
+    if (args[0] === 'diagnostics') throw new Error('no memory')
+    if (args[0] === 'worktree') return { worktrees: [worktrees[0], bot] }
+    if (args[1] === 'list') return { terminals: [term('t1', 'l1')] }
+    closed.push(args[3])
+  }
+  const rpc = async (method: string, p: Record<string, unknown>) => {
+    if (method !== 'worktree.sleep' && method !== 'agentSession.close') throw new Error('use the CLI')
+    if (method === 'worktree.sleep') return void closed.push(`sleep ${p.worktree}`)
+    closed.push(p.sessionId as string)
+    agents = agents.filter((a) => a.orcaSessionId !== p.sessionId)
+  }
+  const popup: Popup = {
+    draw: (data) => void (shown = data.workers.length),
+    ask: async () => {
+      asked++
+      whileOpen(agents)
+      return answer
+    },
+    stop: () => {}
+  }
+  activate(orca as never, run, rpc, popup)
+  assert.equal(commands['session-cleanup.closeIdle'](), undefined)
+  await new Promise<void>((resolve) => setTimeout(resolve, 20))
+  if (answer !== 'close') commands['session-cleanup.closeIdle']()
+  await new Promise<void>((resolve) => setTimeout(resolve, 20))
+  await deactivate()
+  return { closed, notes, shown, asked }
+}
+
+test('"Close all" closes every listed worker', async () => {
+  const r = await clickIdleWorkers('close')
+  assert.equal(r.shown, 5)
+  assert.deepEqual(r.closed.sort(), ['c1', 'c2', 'sleep id:b3', 'term_t1'])
+  assert.deepEqual(r.notes, ['Closed 3 agent(s), put 1 bot(s) to sleep.'])
+})
+
+test('a click on the button that dismissed the popover does not reopen it', async () => {
+  assert.equal((await clickIdleWorkers('button')).asked, 1)
+  assert.equal((await clickIdleWorkers('cancel')).asked, 2)
+})
+
+test('Cancel closes nothing', async () => {
+  assert.deepEqual((await clickIdleWorkers('cancel')).closed, [])
+})
+
+test('skips a worker that got busy, and one that appeared, while the popover was open', async () => {
+  const r = await clickIdleWorkers('close', (agents) => {
+    agents[0].state = 'working'
+    agents.push(chat('new', 'done', Date.now()))
+  })
+  assert.deepEqual(r.closed.sort(), ['c2', 'sleep id:b3', 'term_t1'])
+  assert.deepEqual(r.notes, ['Closed 2 agent(s), put 1 bot(s) to sleep, skipped 1 no longer idle.'])
 })

@@ -7,6 +7,8 @@ export interface PsAgent {
   paneKey: string
   state: AgentState | string
   agentType?: string | null
+  taskTitle?: string | null
+  conversationName?: string | null
   stateStartedAt?: number | null
   updatedAt?: number | null
   children?: PsAgent[]
@@ -76,6 +78,7 @@ export interface TabTarget {
   tabId: string
   workspace: string
   agent: string
+  title: string
   idleMinutes: number
   /** Last activity (ms), used to work out when it becomes due. */
   lastAt: number
@@ -163,6 +166,7 @@ export function pickTabs(
         tabId: term.tabId,
         workspace: w.displayName,
         agent: a.agentType ?? 'agent',
+        title: a.conversationName ?? a.taskTitle ?? '',
         idleMinutes: Math.floor(idle),
         lastAt: last
       })
@@ -253,6 +257,110 @@ export function pickWorkspaces(worktrees: PsWorktree[], now: number, idleMinutes
     out.push({ kind: 'workspace', worktreeId: w.worktreeId, workspace: w.displayName, idleMinutes: Math.floor(idle), lastAt: last })
   }
   return out
+}
+
+/** An idle agent in a bot's home. It closes by sleeping the bot, which keeps its conversation. */
+export interface BotAgentTarget {
+  kind: 'botAgent'
+  paneKey: string
+  worktreeId: string
+  workspace: string
+  agent: string
+  title: string
+  idleMinutes: number
+  lastAt: number
+}
+
+/** What the "Sessions" popover lists: any finished agent tab, chat or bot. `memory` is in bytes. */
+export type IdleWorker = (TabTarget | ChatTarget | BotAgentTarget) & { memory?: number }
+
+/** The part of `orca diagnostics memory --json` used here. */
+export interface MemorySnapshot {
+  totalMemory: number
+  host: { totalMemory: number }
+  worktrees?: {
+    sessions?: { paneKey?: string | null; memory: number }[]
+    chats?: { agentSessionId: string; memory: number }[]
+  }[]
+}
+
+const chatIdOfPane = (paneKey: string): string => paneKey.slice('structured-agent-session-'.length).split(':')[0]
+
+function workerKey(w: IdleWorker): string {
+  if (w.kind === 'tab') return `tab:${w.tabId}`
+  if (w.kind === 'chat') return `chat:${w.sessionId}`
+  return isChatPane(w.paneKey) ? `chat:${chatIdOfPane(w.paneKey)}` : `tab:${w.paneKey.split(':')[0]}`
+}
+
+/** Bytes per worker key; a tab's is the sum of its panes. */
+function memoryByKey(snapshot: MemorySnapshot): Map<string, number> {
+  const bytes = new Map<string, number>()
+  const add = (key: string, n: number) => bytes.set(key, (bytes.get(key) ?? 0) + n)
+  for (const w of snapshot.worktrees ?? []) {
+    for (const s of w.sessions ?? []) if (s.paneKey) add(`tab:${s.paneKey.split(':')[0]}`, s.memory)
+    for (const c of w.chats ?? []) add(`chat:${c.agentSessionId}`, c.memory)
+  }
+  return bytes
+}
+
+/**
+ * Agents of bots that can sleep. Sleeping stops everything in the bot's home, so a bot with a busy
+ * agent, or with a terminal that is not an agent's, is left out.
+ */
+function pickBotAgents(worktrees: PsWorktree[], terminals: TerminalRow[], now: number): BotAgentTarget[] {
+  const out: BotAgentTarget[] = []
+  for (const w of worktrees) {
+    const agents = w.agents ?? []
+    if (!w.botHome || !agents.every(allDone)) continue
+    const panes = new Set(agents.map((a) => a.paneKey))
+    if (terminals.some((t) => t.worktreeId === w.worktreeId && !panes.has(`${t.tabId}:${t.leafId}`))) continue
+    for (const a of agents) {
+      const lastAt = lastActivity(a)
+      out.push({
+        kind: 'botAgent',
+        paneKey: a.paneKey,
+        worktreeId: w.worktreeId,
+        workspace: w.displayName,
+        agent: a.agentType ?? 'agent',
+        title: a.conversationName ?? a.taskTitle ?? '',
+        idleMinutes: Math.floor((now - lastAt) / 60000),
+        lastAt
+      })
+    }
+  }
+  return out
+}
+
+/**
+ * Every idle worker, however short its idle time, longest idle first. A sleeping bot's chats still
+ * read as done, so with a `snapshot` only bot agents that have a live process are listed.
+ */
+export function pickIdleWorkers(
+  worktrees: PsWorktree[],
+  terminals: TerminalRow[],
+  rows: AgentRow[],
+  now: number,
+  snapshot: MemorySnapshot | null = null
+): IdleWorker[] {
+  const bytes = snapshot && memoryByKey(snapshot)
+  const all: IdleWorker[] = [
+    ...pickTabs(worktrees, terminals, now, null),
+    ...pickChats(rows, worktrees, now, null),
+    ...pickBotAgents(worktrees, terminals, now)
+  ]
+  return all
+    .map((w) => ({ ...w, memory: bytes?.get(workerKey(w)) }))
+    .filter((w) => w.kind !== 'botAgent' || !bytes || w.memory !== undefined)
+    .sort((a, b) => a.lastAt - b.lastAt)
+}
+
+/** Agents that are not done, so are kept. */
+export const countBusy = (rows: AgentRow[]): number => rows.filter((r) => r.state !== 'done').length
+
+/** The workers idle now that the person also saw in the popover: nothing new, nothing busy again. */
+export function stillIdle(shown: IdleWorker[], idleNow: IdleWorker[]): IdleWorker[] {
+  const keys = new Set(shown.map(workerKey))
+  return idleNow.filter((w) => keys.has(workerKey(w)))
 }
 
 export function parseBots(value: unknown): string[] {
